@@ -1,10 +1,9 @@
 import html
 import re
 
-from bs4 import BeautifulSoup
-
 
 def clean_content(text):
+    """HTML 태그와 불필요한 공백을 정리한다."""
     text = html.unescape(str(text))
     text = re.sub(r"<[^>]+>", " ", text)
     text = re.sub(r"\s+", " ", text)
@@ -12,22 +11,22 @@ def clean_content(text):
 
 
 def get_rss_content(entry):
+    """RSS 항목에서 사용할 본문을 하나 찾아서 반환한다."""
     content_fields = ["summary", "description", "content"]
 
     for field in content_fields:
         value = entry.get(field)
 
         if isinstance(value, list):
-            for item in value:
-                if isinstance(item, dict):
-                    item = item.get("value", "")
-                content = clean_content(item)
-                if content and content != "내용 없음":
-                    return content
+            values = value
         else:
-            if isinstance(value, dict):
-                value = value.get("value", "")
-            content = clean_content(value or "")
+            values = [value]
+
+        for item in values:
+            if isinstance(item, dict):
+                item = item.get("value", "")
+
+            content = clean_content(item or "")
             if content and content != "내용 없음":
                 return content
 
@@ -35,7 +34,8 @@ def get_rss_content(entry):
 
 
 def remove_unnecessary_tags(soup):
-    remove_names = [
+    """페이지에서 메뉴나 광고처럼 본문이 아닌 태그를 지운다."""
+    remove_tags = [
         "script",
         "style",
         "noscript",
@@ -47,7 +47,7 @@ def remove_unnecessary_tags(soup):
         "iframe",
     ]
 
-    for tag in soup.find_all(remove_names):
+    for tag in soup.find_all(remove_tags):
         tag.decompose()
 
     remove_words = [
@@ -64,25 +64,21 @@ def remove_unnecessary_tags(soup):
     ]
 
     for tag in soup.find_all(True):
-        if tag.attrs is None:
-            continue
-        class_value = tag.get("class", [])
-        if isinstance(class_value, list):
-            class_value = " ".join(class_value)
-        id_value = str(tag.get("id") or "")
-        attributes = (str(class_value) + " " + id_value).lower()
-        should_remove = False
+        class_name = tag.get("class", [])
+        if isinstance(class_name, list):
+            class_name = " ".join(class_name)
+
+        tag_id = str(tag.get("id") or "")
+        tag_info = (str(class_name) + " " + tag_id).lower()
 
         for word in remove_words:
-            if word in attributes:
-                should_remove = True
+            if word in tag_info:
+                tag.decompose()
                 break
-
-        if should_remove:
-            tag.decompose()
 
 
 def is_noise_text(text):
+    """본문에 넣지 않을 안내 문구인지 확인한다."""
     noise_words = [
         "광고",
         "문의 사항",
@@ -102,13 +98,15 @@ def is_noise_text(text):
         "작성:",
     ]
 
-    for noise_word in noise_words:
-        if noise_word.lower() in text.lower():
+    for word in noise_words:
+        if word.lower() in text.lower():
             return True
+
     return False
 
 
 def get_main_area(soup):
+    """본문으로 보이는 영역을 순서대로 찾는다."""
     content_area = soup.select_one(".content_html")
     if content_area is not None:
         return content_area
@@ -125,21 +123,27 @@ def get_main_area(soup):
 
 
 def get_page_lines(soup):
+    """페이지 본문을 줄 단위로 나누고 중복을 제거한다."""
     remove_unnecessary_tags(soup)
+    page = get_main_area(soup)
     lines = []
-    page_text = get_main_area(soup).get_text("\n")
-    for line in page_text.splitlines():
+
+    for line in page.get_text("\n").splitlines():
         line = clean_content(line)
         if len(line) < 2:
             continue
 
-        if not is_noise_text(line) and line not in lines:
+        if is_noise_text(line):
+            continue
+
+        if line not in lines:
             lines.append(line)
 
     return lines
 
 
 def is_section_line(line):
+    """KISA 페이지의 다음 본문 구역이 시작됐는지 확인한다."""
     section_words = [
         "개요",
         "설명",
@@ -150,30 +154,35 @@ def is_section_line(line):
         "해결 방법",
         "조치 방법",
     ]
+    line = line.strip(" :：-–")
 
-    for section_word in section_words:
-        normalized_line = line.strip(" :：-–")
-        if normalized_line == section_word:
+    for word in section_words:
+        if line == word:
             return True
+
     return False
 
 
 def extract_kisa_content(soup):
+    """KISA 페이지에서 구역별 본문과 표 내용을 가져온다."""
     remove_unnecessary_tags(soup)
     content_area = soup.select_one(".content_html")
 
     if content_area is not None:
         result = []
+
         for item in content_area.find_all(["p", "table"]):
             if item.name == "p":
                 text = clean_content(item.get_text(" "))
+
                 if text and not is_noise_text(text):
-                    if "http://" not in text and "https://" not in text:
-                        if not (
-                            "영향을 받는 제품" in text
-                            and "해결" in text
-                        ):
-                            result.append(text)
+                    has_link = "http://" in text or "https://" in text
+                    is_table_title = (
+                        "영향을 받는 제품" in text and "해결" in text
+                    )
+
+                    if not has_link and not is_table_title:
+                        result.append(text)
                 continue
 
             table_rows = []
@@ -183,6 +192,7 @@ def extract_kisa_content(soup):
                     cell_text = clean_content(cell.get_text(" "))
                     if cell_text:
                         cells.append(cell_text)
+
                 if cells:
                     table_rows.append(" | ".join(cells))
 
@@ -205,22 +215,26 @@ def extract_kisa_content(soup):
 
     for section_name, section_labels in sections:
         start_index = -1
+
         for index, line in enumerate(lines):
             for label in section_labels:
                 if label in line:
                     start_index = index
                     break
-            if start_index >= 0:
-                break
+            if start_index == -1:
+                continue
+            break
 
-        if start_index < 0:
+        if start_index == -1:
             continue
 
-        section_lines = []
         first_line = lines[start_index]
         first_text = first_line
         for label in section_labels:
-            first_text = first_text.replace(label, "", 1).strip(" :：-–")
+            first_text = first_text.replace(label, "", 1)
+        first_text = first_text.strip(" :：-–")
+
+        section_lines = []
         if first_text and first_text != first_line:
             section_lines.append(first_text)
 
@@ -238,6 +252,7 @@ def extract_kisa_content(soup):
 
 
 def extract_general_content(soup):
+    """일반 웹페이지에서 읽을 만한 문장 몇 개를 가져온다."""
     lines = get_page_lines(soup)
     paragraphs = []
 
@@ -263,8 +278,9 @@ def extract_general_content(soup):
         sentence = clean_content(sentence)
         if len(sentence) < 20:
             continue
+
         selected_sentences.append(sentence)
-        if len(selected_sentences) >= 5:
+        if len(selected_sentences) == 5:
             break
 
     if selected_sentences:
